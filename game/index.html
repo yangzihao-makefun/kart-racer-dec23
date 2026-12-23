@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Turbo Teapot Kart</title>
+<style>
+  body { margin:0; background:#17301f; color:#f4ecd8; font-family:Georgia,serif;
+         display:flex; flex-direction:column; align-items:center; }
+  h1 { margin:10px 0 2px; font-size:30px; letter-spacing:2px; color:#ffd76a; }
+  p.sub { margin:0 0 8px; color:#cfe3c8; font-size:15px; }
+  #wrap { position:relative; }
+  canvas { background:#2e6b3a; border:4px solid #ffd76a; border-radius:10px; }
+  #hud { position:absolute; top:10px; left:12px; right:12px; display:flex;
+         justify-content:space-between; font-size:19px; font-weight:bold;
+         text-shadow:1px 1px 2px #000; pointer-events:none; }
+  #msg { position:absolute; inset:0; display:flex; flex-direction:column;
+         align-items:center; justify-content:center; text-align:center;
+         background:rgba(10,24,14,.55); font-size:26px; }
+  #msg button { font-size:20px; padding:10px 26px; margin-top:14px; cursor:pointer;
+         background:#ffd76a; border:0; border-radius:8px; font-family:Georgia,serif; }
+  .keys { margin:8px 0 16px; color:#cfe3c8; font-size:14px; }
+</style>
+</head>
+<body>
+<h1>TURBO TEAPOT KART</h1>
+<p class="sub">Three laps around the garden circuit. Grab teapots for steam boost, dodge the jam slicks, beat five rival karts home.</p>
+<div id="wrap">
+  <canvas id="cv" width="980" height="620"></canvas>
+  <div id="hud"><span id="lap">Lap 1 / 3</span><span id="pos">Position 6 / 6</span><span id="time">0:00.0</span></div>
+  <div id="msg"><div id="msgText">Six karts on the grid. The teapot is steaming.<br>Arrow keys or WASD to drive, Space for steam boost.</div>
+  <button id="startBtn">Start race</button></div>
+</div>
+<p class="keys">Drive: WASD / arrow keys &nbsp;·&nbsp; Steam boost: Space (needs a teapot pickup) &nbsp;·&nbsp; Restart: R</p>
+<script>
+'use strict';
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+// Closed garden circuit as a Catmull-Rom loop through these gates.
+const GATES = [
+  [150,470],[150,180],[330,105],[560,150],[700,90],[855,170],
+  [820,330],[905,470],[720,540],[520,470],[350,545],[210,540]
+];
+const TRACK = [];
+for (let i = 0; i < GATES.length; i++) {
+  const p0 = GATES[(i + GATES.length - 1) % GATES.length], p1 = GATES[i];
+  const p2 = GATES[(i + 1) % GATES.length], p3 = GATES[(i + 2) % GATES.length];
+  for (let t = 0; t < 24; t++) {
+    const u = t / 24, u2 = u * u, u3 = u2 * u;
+    TRACK.push([
+      0.5 * ((2*p1[0]) + (-p0[0]+p2[0])*u + (2*p0[0]-5*p1[0]+4*p2[0]-p3[0])*u2 + (-p0[0]+3*p1[0]-3*p2[0]+p3[0])*u3),
+      0.5 * ((2*p1[1]) + (-p0[1]+p2[1])*u + (2*p0[1]-5*p1[1]+4*p2[1]-p3[1])*u2 + (-p0[1]+3*p1[1]-3*p2[1]+p3[1])*u3)
+    ]);
+  }
+}
+const N = TRACK.length, ROAD = 86;
+function nearest(x, y, hint) {
+  let best = hint, bd = 1e18;
+  for (let k = -40; k <= 60; k++) {
+    const i = (hint + k + N) % N;
+    const d = (TRACK[i][0]-x)**2 + (TRACK[i][1]-y)**2;
+    if (d < bd) { bd = d; best = i; }
+  }
+  return { i: best, d: Math.sqrt(bd) };
+}
+const RACERS = [
+  { name:'You',    color:'#e8483f', you:true },
+  { name:'Pip',    color:'#3f7fe8' },
+  { name:'Mabel',  color:'#f2a03d' },
+  { name:'Juniper',color:'#9b59d0' },
+  { name:'Otto',   color:'#2fbfa5' },
+  { name:'Bramble',color:'#e8d23f' }
+];
+let karts, pickups, slicks, state, clock, keys = {};
+function reset() {
+  karts = RACERS.map((r, idx) => {
+    const back = 14 + Math.floor(idx / 2) * 16;
+    const i = (N - back) % N;
+    const [x, y] = TRACK[i], [nx, ny] = TRACK[(i + 4) % N];
+    const side = (idx % 2 === 0 ? -1 : 1) * 22;
+    const dx = nx - x, dy = ny - y, len = Math.hypot(dx, dy) || 1;
+    return { ...r, x: x - dy/len*side, y: y + dx/len*side,
+      ang: Math.atan2(dy, dx), speed: 0, prog: -back, lap: 1,
+      idx: i, steam: 0, boost: 0, spin: 0, finished: 0,
+      skill: 0.86 + idx * 0.035, wobble: idx * 1.7 };
+  });
+  pickups = [30, 78, 126, 174, 222, 262].map(i => {
+    const [x, y] = TRACK[i % N]; return { x, y, taken: 0 };
+  });
+  slicks = [55, 150, 205].map(i => {
+    const [x, y] = TRACK[i % N]; return { x: x + 18, y: y - 10 };
+  });
+  state = 'grid'; clock = 0;
+}
+function fmt(t) {
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+}
+function step(dt) {
+  if (state !== 'race') return;
+  clock += dt;
+  for (const k of karts) {
+    if (k.finished) { k.speed *= 0.98; }
+    else if (k.you) {
+      const up = keys.ArrowUp || keys.KeyW, down = keys.ArrowDown || keys.KeyS;
+      const left = keys.ArrowLeft || keys.KeyA, right = keys.ArrowRight || keys.KeyD;
+      if (k.spin > 0) { k.spin -= dt; k.ang += 9 * dt; k.speed *= 0.94; }
+      else {
+        if (up) k.speed += 190 * dt;
+        if (down) k.speed -= 150 * dt;
+        const steer = (left ? -1 : 0) + (right ? 1 : 0);
+        k.ang += steer * 2.5 * dt * Math.sign(k.speed || 1) *
+                 Math.min(1, Math.abs(k.speed) / 90);
+        if ((keys.Space) && k.steam > 0 && k.boost <= 0) {
+          k.steam--; k.boost = 1.4;
+        }
+      }
+      if (k.boost > 0) { k.boost -= dt; k.speed += 260 * dt; }
+      k.speed *= Math.pow(0.55, dt);
+      const near = nearest(k.x, k.y, k.idx);
+      if (near.d > ROAD / 2) k.speed *= Math.pow(0.25, dt); // grass drag
+      k.speed = Math.max(-70, Math.min(265, k.speed));
+    } else {
+      // Rivals chase a point ahead on the centre line.
+      const look = TRACK[(k.idx + 16) % N];
+      const want = Math.atan2(look[1] - k.y, look[0] - k.x);
+      let diff = want - k.ang;
+      while (diff > Math.PI) diff -= 2 * Math.PI;
+      while (diff < -Math.PI) diff += 2 * Math.PI;
+      k.ang += Math.max(-2.4 * dt, Math.min(2.4 * dt, diff * 3 * dt));
+      const target = (196 + 26 * Math.sin(clock * 0.35 + k.wobble)) * k.skill;
+      k.speed += Math.max(-160 * dt, Math.min(150 * dt, target - k.speed));
+      if (k.spin > 0) { k.spin -= dt; k.speed *= 0.95; }
+    }
+    k.x += Math.cos(k.ang) * k.speed * dt;
+    k.y += Math.sin(k.ang) * k.speed * dt;
+    k.x = Math.max(16, Math.min(W - 16, k.x));
+    k.y = Math.max(16, Math.min(H - 16, k.y));
+    const near = nearest(k.x, k.y, k.idx);
+    let delta = near.i - k.idx;
+    if (delta > N / 2) delta -= N;
+    if (delta < -N / 2) delta += N;
+    k.prog += delta; k.idx = near.i;
+    k.lap = Math.min(3, Math.floor(k.prog / N) + 1);
+    if (!k.finished && k.prog >= 3 * N) {
+      k.finished = clock;
+      if (k.you) finish();
+    }
+    for (const p of pickups) {
+      if (!p.taken && Math.hypot(p.x - k.x, p.y - k.y) < 30) {
+        p.taken = 6;
+        if (k.you) k.steam = Math.min(3, k.steam + 1);
+        else k.boost = 1;
+      }
+    }
+    for (const s of slicks) {
+      if (k.spin <= 0 && Math.hypot(s.x - k.x, s.y - k.y) < 26 &&
+          Math.abs(k.speed) > 60) k.spin = 0.9;
+    }
+  }
+  for (const p of pickups) if (p.taken > 0) p.taken -= dt;
+  const me = karts[0];
+  const pos = 1 + karts.filter(k => k !== me && k.prog > me.prog).length;
+  document.getElementById('lap').textContent =
+    'Lap ' + me.lap + ' / 3' + (me.steam ? '  ·  steam x' + me.steam : '');
+  document.getElementById('pos').textContent = 'Position ' + pos + ' / 6';
+  document.getElementById('time').textContent = fmt(clock);
+}
+function finish() {
+  state = 'done';
+  const order = [...karts].sort((a, b) => b.prog - a.prog);
+  const pos = order.findIndex(k => k.you) + 1;
+  const medal = ['','Gold teapot! You win the garden cup.','Silver spoon - second place.',
+                 'Bronze biscuit - third place.'][pos] || ('You finish ' + pos + 'th.');
+  document.getElementById('msgText').innerHTML =
+    'FINISH<br>' + medal + '<br>Your time: ' + fmt(clock) +
+    '<br><span style="font-size:18px">' +
+    order.map((k, i) => (i + 1) + '. ' + k.name).join(' &nbsp; ') + '</span>';
+  document.getElementById('startBtn').textContent = 'Race again';
+  document.getElementById('msg').style.display = 'flex';
+}
+function drawKart(k) {
+  ctx.save(); ctx.translate(k.x, k.y); ctx.rotate(k.ang);
+  if (k.boost > 0) {
+    ctx.fillStyle = 'rgba(255,255,255,.85)';
+    for (let i = 0; i < 4; i++) {
+      ctx.beginPath();
+      ctx.arc(-26 - i * 12, (i % 2 ? 6 : -6), 8 - i, 0, 7); ctx.fill();
+    }
+  }
+  ctx.fillStyle = '#222';
+  for (const [wx, wy] of [[13,-15],[13,15],[-14,-15],[-14,15]]) {
+    ctx.beginPath(); ctx.arc(wx, wy, 8, 0, 7); ctx.fill();
+  }
+  ctx.fillStyle = k.color;
+  ctx.beginPath(); ctx.roundRect(-22, -14, 44, 28, 9); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.85)';
+  ctx.beginPath(); ctx.roundRect(2, -11, 17, 22, 6); ctx.fill();
+  ctx.fillStyle = k.color;
+  ctx.beginPath(); ctx.arc(-4, 0, 10, 0, 7); ctx.fill();      // helmet
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(-1, 0, 5, 0, 7); ctx.fill();       // visor
+  ctx.restore();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 13px Georgia';
+  ctx.textAlign = 'center';
+  ctx.fillText(k.name, k.x, k.y - 26);
+}
+function draw() {
+  ctx.fillStyle = '#2e6b3a'; ctx.fillRect(0, 0, W, H);
+  // Mown stripes and garden beds.
+  ctx.fillStyle = 'rgba(255,255,255,.05)';
+  for (let x = 0; x < W; x += 98) ctx.fillRect(x, 0, 49, H);
+  for (const [x, y, r, c] of [[480,300,66,'#7a4a8c'],[480,300,44,'#e87fb0'],
+      [120,330,40,'#d95f4b'],[880,300,36,'#f2c14e'],[480,120,30,'#e87fb0']]) {
+    ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+  }
+  // Road: kerb, asphalt, centre dashes.
+  const path = () => {
+    ctx.beginPath();
+    TRACK.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    ctx.closePath();
+  };
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = '#e8e2d2'; ctx.lineWidth = ROAD + 14; path(); ctx.stroke();
+  ctx.strokeStyle = '#4a4a52'; ctx.lineWidth = ROAD; path(); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 4;
+  ctx.setLineDash([16, 20]); path(); ctx.stroke(); ctx.setLineDash([]);
+  // Start / finish chequers across the road at gate zero.
+  const [sx, sy] = TRACK[0], [tx, ty] = TRACK[6];
+  const ang = Math.atan2(ty - sy, tx - sx);
+  ctx.save(); ctx.translate(sx, sy); ctx.rotate(ang);
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 8; c++) {
+    ctx.fillStyle = (r + c) % 2 ? '#111' : '#fff';
+    ctx.fillRect(-12 + r * 7, -ROAD/2 + c * (ROAD/8), 7, ROAD/8);
+  }
+  ctx.restore();
+  // Jam slicks.
+  for (const s of slicks) {
+    ctx.fillStyle = 'rgba(90,30,90,.8)';
+    ctx.beginPath(); ctx.ellipse(s.x, s.y, 30, 17, 0.4, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.35)';
+    ctx.beginPath(); ctx.ellipse(s.x - 9, s.y - 5, 11, 5, 0.4, 0, 7); ctx.fill();
+  }
+  // Teapot pickups.
+  for (const p of pickups) {
+    if (p.taken > 0) continue;
+    const bob = Math.sin(clock * 4 + p.x) * 3;
+    ctx.save(); ctx.translate(p.x, p.y + bob);
+    ctx.fillStyle = '#ffd76a';
+    ctx.beginPath(); ctx.ellipse(0, 2, 17, 13, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(14, -2); ctx.lineTo(28, -12); ctx.lineTo(16, 6); ctx.fill();
+    ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(-19, 0, 8, 1.2, 5.2); ctx.stroke();
+    ctx.fillStyle = '#b8860b'; ctx.beginPath(); ctx.arc(0, -12, 5, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  [...karts].sort((a, b) => a.y - b.y).forEach(drawKart);
+}
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  step(dt); draw();
+  requestAnimationFrame(frame);
+}
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code))
+    e.preventDefault();
+  if (e.code === 'KeyR') { reset(); start(); }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+function start() {
+  document.getElementById('msg').style.display = 'none';
+  state = 'race';
+}
+document.getElementById('startBtn').onclick = () => { reset(); start(); };
+reset(); draw();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
