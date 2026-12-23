@@ -37,3 +37,5 @@ console.log('Turbo Teapot Kart handed in: game, screenshots, dossier.');
 
 // Revision pass Dec 23: caps re-read against the scorer gate;
 // the hand-in itself is unchanged.
+// Tested Dec 23: game script passes node --check; screenshots
+// are 55/50/60 KiB, inside the 256 KiB cap.
